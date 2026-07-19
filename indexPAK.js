@@ -27,8 +27,53 @@ const isAdmin = (id) => ADMIN_IDS.includes(id);
 const adminState = {};
 const userCart = {};
 
+// Pusat Data Perintah Admin (Ubah/Tambah di sini saja!)
+const DAFTAR_PERINTAH_ADMIN = [
+  {
+    cmd: "/addp",
+    desc: "Tambah produk utama baru",
+    kategori: "📦 MANAJEMEN PRODUK",
+  },
+  {
+    cmd: "/editp",
+    desc: "Ubah nama/kode produk",
+    kategori: "📦 MANAJEMEN PRODUK",
+  },
+  { cmd: "/remp", desc: "Hapus produk", kategori: "📦 MANAJEMEN PRODUK" },
+  {
+    cmd: "/varian",
+    desc: "Kelola varian & harga produk",
+    kategori: "📦 MANAJEMEN PRODUK",
+  },
+  {
+    cmd: "/addstok",
+    desc: "Tambah stok sekaligus banyak (bulk)",
+    kategori: "🛒 MANAJEMEN STOK",
+  },
+  {
+    cmd: "/managestok",
+    desc: "Kelola isi stok satuan (Edit/Hapus ID)",
+    kategori: "🛒 MANAJEMEN STOK",
+  },
+  {
+    cmd: "/take",
+    desc: "Ambil stok gratis (Interaktif / Instan)",
+    kategori: "🛒 MANAJEMEN STOK",
+  },
+  {
+    cmd: "/bc",
+    desc: "Broadcast pesan ke semua pengguna bot",
+    kategori: "📢 FITUR LAINNYA",
+  },
+  {
+    cmd: "/cancel",
+    desc: "Membatalkan proses input yang berjalan",
+    kategori: "📢 FITUR LAINNYA",
+  },
+];
+
 async function sendKatalog(chatId, page = 1, messageId = null) {
-  const limit = 2;
+  const limit = 5;
   const offset = (page - 1) * limit;
 
   // PERBAIKAN 1: Tarik tabel produk SEKALIGUS nempel sama tabel varian (Join Query)
@@ -39,7 +84,7 @@ async function sendKatalog(chatId, page = 1, messageId = null) {
   } = await supabase
     .from("produk")
     .select("*, varian(stok)", { count: "exact" }) // <-- Cuma 1 baris ini rahasianya!
-    .order("id", { ascending: true })
+    .order("nama_produk", { ascending: true })
     .range(offset, offset + limit - 1);
 
   if (error || !products) return;
@@ -408,7 +453,8 @@ async function prosesInputAdmin(chatId, text, state) {
       const { data: variants } = await supabase
         .from("varian")
         .select("*")
-        .eq("kode_produk", targetText);
+        .eq("kode_produk", targetText)
+        .order("nama_varian", { ascending: true });
       if (!variants || variants.length === 0)
         return bot.sendMessage(chatId, "❌ Produk gapunya varian.");
 
@@ -477,6 +523,141 @@ async function prosesInputAdmin(chatId, text, state) {
           },
         },
       );
+
+    // --- 6. MANAGE STOK SATUAN (TAMBAH, EDIT, HAPUS) ---
+    case "WAITING_MANAGE_STOK_KODE":
+      const { data: vInfo } = await supabase
+        .from("varian")
+        .select("*")
+        .eq("kode_varian", targetText)
+        .single();
+      if (!vInfo)
+        return bot.sendMessage(chatId, "❌ Kode varian tidak ditemukan.");
+
+      adminState[chatId].target_v_kode = targetText;
+      adminState[chatId].step = "CHOOSE_STOK_ACTION";
+
+      // Tarik daftar stok yang available
+      const { data: listStokMan } = await supabase
+        .from("stok_detail")
+        .select("id, data_akun")
+        .eq("kode_varian", targetText)
+        .eq("status", "available")
+        .order("id", { ascending: true });
+
+      let txtStok = `📦 *Varian:* ${vInfo.nama_varian}\nTotal Stok Tersedia: ${listStokMan ? listStokMan.length : 0}\n\n`;
+      if (listStokMan && listStokMan.length > 0) {
+        listStokMan.forEach((st, idx) => {
+          txtStok += `${idx + 1}. [ID: \`${st.id}\`] ${st.data_akun}\n`;
+        });
+      }
+
+      return bot.sendMessage(chatId, txtStok + "\n*Pilih aksi di bawah ini:*", {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "➕ Tambah (1 Akun)", callback_data: "stok_add" }],
+            [
+              { text: "✏️ Edit via ID", callback_data: "stok_edit" },
+              { text: "🗑️ Hapus via ID", callback_data: "stok_del" },
+            ],
+          ],
+        },
+      });
+
+    case "WAITING_STOK_ADD_DATA":
+      await supabase.from("stok_detail").insert([
+        {
+          kode_varian: state.target_v_kode,
+          data_akun: text,
+          instruksi: "Garansi aktif.",
+          status: "available",
+        },
+      ]);
+      const { count: cAdd } = await supabase
+        .from("stok_detail")
+        .select("*", { count: "exact", head: true })
+        .eq("kode_varian", state.target_v_kode)
+        .eq("status", "available");
+      await supabase
+        .from("varian")
+        .update({ stok: cAdd || 0 })
+        .eq("kode_varian", state.target_v_kode);
+      cancelAdmin(chatId);
+      return bot.sendMessage(
+        chatId,
+        "✅ Stok berhasil ditambahkan!\nKatalog telah diperbarui.",
+        {
+          reply_markup: {
+            keyboard: [[{ text: "🏷️ List Produk" }]],
+            resize_keyboard: true,
+          },
+        },
+      );
+
+    case "WAITING_STOK_EDIT_ID":
+      adminState[chatId].target_stok_id = text.trim();
+      adminState[chatId].step = "WAITING_STOK_EDIT_VAL";
+      return bot.sendMessage(
+        chatId,
+        "📝 Masukkan **Data Akun Baru** untuk ID tersebut:",
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            keyboard: [[{ text: "❌ Batal" }]],
+            resize_keyboard: true,
+          },
+        },
+      );
+
+    case "WAITING_STOK_EDIT_VAL":
+      await supabase
+        .from("stok_detail")
+        .update({ data_akun: text })
+        .eq("id", state.target_stok_id);
+      cancelAdmin(chatId);
+      return bot.sendMessage(chatId, "✅ Data akun berhasil diupdate!", {
+        reply_markup: {
+          keyboard: [[{ text: "🏷️ List Produk" }]],
+          resize_keyboard: true,
+        },
+      });
+
+    case "WAITING_STOK_DEL_ID":
+      await supabase.from("stok_detail").delete().eq("id", text.trim());
+      const { count: cDel } = await supabase
+        .from("stok_detail")
+        .select("*", { count: "exact", head: true })
+        .eq("kode_varian", state.target_v_kode)
+        .eq("status", "available");
+      await supabase
+        .from("varian")
+        .update({ stok: cDel || 0 })
+        .eq("kode_varian", state.target_v_kode);
+      cancelAdmin(chatId);
+      return bot.sendMessage(
+        chatId,
+        "✅ Stok berhasil dihapus!\nKatalog telah diperbarui.",
+        {
+          reply_markup: {
+            keyboard: [[{ text: "🏷️ List Produk" }]],
+            resize_keyboard: true,
+          },
+        },
+      );
+
+    // --- AMBIL STOK INTERAKTIF ---
+    case "WAITING_TAKE_QTY":
+      const qty = parseInt(text);
+      if (isNaN(qty) || qty <= 0) {
+        return bot.sendMessage(chatId, "⚠️ Masukkan angka yang valid!");
+      }
+
+      // Hapus state agar tidak nyangkut
+      delete adminState[chatId];
+
+      // Panggil fungsi eksekusi
+      return eksekusiAmbilStok(chatId, state.v_kode, qty);
   }
 }
 
@@ -484,19 +665,21 @@ bot.on("message", async (msg) => {
   const text = msg.text;
   const chatId = msg.chat.id;
 
-  const menuButtons = [
+  // Tombol dasar untuk user biasa
+  const baseButtons = [
     "🏷️ List Produk",
     "🎟️ Voucher",
     "📁 Laporan Stok",
     "/start",
     "/cancel",
     "❌ Batal",
-    "/addp",
-    "/remp",
-    "/editp",
-    "/varian",
-    "/addstok",
   ];
+
+  // Otomatis mengambil semua properti 'cmd' dari DAFTAR_PERINTAH_ADMIN
+  const adminCmds = DAFTAR_PERINTAH_ADMIN.map((item) => item.cmd);
+
+  // Menggabungkan tombol user + perintah admin secara otomatis
+  const menuButtons = [...baseButtons, ...adminCmds];
 
   const cancelAdmin = (id) => delete adminState[id];
 
@@ -526,6 +709,44 @@ bot.on("message", async (msg) => {
   }
 
   // --- MENU ADMIN COMMANDS ---
+
+  // --- MENU BANTUAN ADMIN OTOMATIS (DYNAMIC GENERATOR) ---
+  if (
+    (text === "/admin" || text === "/menuadmin" || text === "/help") &&
+    isAdmin(chatId)
+  ) {
+    let helpText = `🛠️ *PUSAT KENDALI ADMIN KALL STORE* 🛠️\n\n`;
+    helpText += `Berikut adalah daftar perintah yang aktif saat ini:\n\n`;
+
+    // Grouping perintah berdasarkan kategori secara otomatis
+    const kategoriUnik = [
+      ...new Set(DAFTAR_PERINTAH_ADMIN.map((item) => item.kategori)),
+    ];
+
+    kategoriUnik.forEach((kategori) => {
+      helpText += `*${kategori}*\n`;
+      // Ambil perintah yang termasuk dalam kategori ini
+      const cmdDiKategori = DAFTAR_PERINTAH_ADMIN.filter(
+        (item) => item.kategori === kategori,
+      );
+
+      cmdDiKategori.forEach((p) => {
+        const contohArgumen =
+          p.cmd === "/bc"
+            ? " [pesan]"
+            : p.cmd === "/take"
+              ? " [kode] [jumlah]"
+              : "";
+        helpText += `• \`${p.cmd}${contohArgumen}\` - ${p.desc}\n`;
+      });
+      helpText += `\n`;
+    });
+
+    helpText += `_💡 Tips: Jika bot terasa nyangkut saat kamu menginput sesuatu, ketik /cancel untuk mereset sesi admin kamu._`;
+
+    return bot.sendMessage(chatId, helpText, { parse_mode: "Markdown" });
+  }
+
   if (text === "/addp" && isAdmin(chatId)) {
     adminState[chatId] = { step: "WAITING_NAME" };
     return bot.sendMessage(
@@ -546,7 +767,7 @@ bot.on("message", async (msg) => {
     const { data: products } = await supabase
       .from("produk")
       .select("*")
-      .order("id", { ascending: true });
+      .order("nama_produk", { ascending: true });
     if (!products || products.length === 0)
       return bot.sendMessage(chatId, "📭 Belum ada produk di database.");
 
@@ -570,7 +791,7 @@ bot.on("message", async (msg) => {
     const { data: products } = await supabase
       .from("produk")
       .select("*")
-      .order("id", { ascending: true });
+      .order("nama_produk", { ascending: true });
     if (!products || products.length === 0)
       return bot.sendMessage(chatId, "📭 Belum ada produk untuk diedit.");
 
@@ -594,7 +815,7 @@ bot.on("message", async (msg) => {
     const { data: products } = await supabase
       .from("produk")
       .select("*")
-      .order("id", { ascending: true });
+      .order("nama_produk", { ascending: true });
     if (!products || products.length === 0)
       return bot.sendMessage(
         chatId,
@@ -621,7 +842,7 @@ bot.on("message", async (msg) => {
     const { data: products } = await supabase
       .from("produk")
       .select("*")
-      .order("id", { ascending: true });
+      .order("nama_produk", { ascending: true });
     if (!products || products.length === 0)
       return bot.sendMessage(
         chatId,
@@ -641,6 +862,70 @@ bot.on("message", async (msg) => {
         keyboard: [[{ text: "❌ Batal" }]],
         resize_keyboard: true,
       },
+    });
+  }
+
+  if (text === "/managestok" && isAdmin(chatId)) {
+    const { data: variants } = await supabase
+      .from("varian")
+      .select("kode_varian, nama_varian, produk(nama_produk)");
+    if (!variants || variants.length === 0)
+      return bot.sendMessage(chatId, "📭 Belum ada varian produk.");
+
+    let listText =
+      "⚙️ *[MANAGE ISI STOK]*\n\nSilakan pilih **Kode Varian** yang ingin diedit isinya:\n\n";
+    variants.forEach((v, i) => {
+      listText += `${i + 1}. ${v.produk?.nama_produk} - ${v.nama_varian} (\`${v.kode_varian}\`)\n`;
+    });
+
+    adminState[chatId] = { step: "WAITING_MANAGE_STOK_KODE" };
+    return bot.sendMessage(chatId, listText, {
+      parse_mode: "Markdown",
+      reply_markup: {
+        keyboard: [[{ text: "❌ Batal" }]],
+        resize_keyboard: true,
+      },
+    });
+  }
+
+  // --- AMBIL STOK MANUAL OLEH ADMIN (FREE) ---
+  if (text && text.startsWith("/take") && isAdmin(chatId)) {
+    const parts = text.split(" ");
+
+    // JIKA ADMIN HAFAL KODE (Jalur Cepat: /take nfx-ind 1)
+    if (parts.length >= 2) {
+      const kodeVarian = parts[1].trim().toLowerCase();
+      const qty = parseInt(parts[2]) || 1;
+      return eksekusiAmbilStok(chatId, kodeVarian, qty); // Kita pindah logikanya ke fungsi terpisah agar rapi
+    }
+
+    // JIKA ADMIN LUPA KODE (Jalur Tombol Interaktif)
+    const { data: variants } = await supabase
+      .from("varian")
+      .select("kode_varian, nama_varian, stok, produk(nama_produk)")
+      .gt("stok", 0); // Hanya tampilkan yang stoknya lebih dari 0
+
+    if (!variants || variants.length === 0) {
+      return bot.sendMessage(chatId, "📭 Semua stok sedang kosong.");
+    }
+
+    let listText =
+      "🎁 *[AMBIL STOK MANUAL]*\n\nPilih varian yang ingin diambil:\n";
+    const inlineButtons = [];
+
+    // Buat tombol untuk setiap varian
+    variants.forEach((v) => {
+      inlineButtons.push([
+        {
+          text: `${v.produk?.nama_produk} - ${v.nama_varian} (Sisa: ${v.stok})`,
+          callback_data: `take_choose_${v.kode_varian}`,
+        },
+      ]);
+    });
+
+    return bot.sendMessage(chatId, listText, {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: inlineButtons },
     });
   }
 
@@ -721,14 +1006,15 @@ bot.on("message", async (msg) => {
     const { data: products } = await supabase
       .from("produk")
       .select("*")
-      .order("id", { ascending: true });
+      .order("nama_produk", { ascending: true });
 
     if (products && products[index]) {
       const p = products[index];
       const { data: variants } = await supabase
         .from("varian")
         .select("*")
-        .eq("kode_produk", p.kode_produk);
+        .eq("kode_produk", p.kode_produk)
+        .order("nama_varian", { ascending: true });
 
       let vText = `🛍️ *PRODUCT DETAIL*\n──────────────\n*Name:* ${p.nama_produk}\n*Info:* Premium Quality\n──────────────\n\n*AVAILABLE VARIATION:*\n`;
       const vButtons = [];
@@ -853,7 +1139,8 @@ bot.on("callback_query", async (query) => {
     const { data: variants } = await supabase
       .from("varian")
       .select("*")
-      .eq("kode_produk", kodeProdukInduk);
+      .eq("kode_produk", kodeProdukInduk)
+      .order("nama_varian", { ascending: true });
     if (p && variants) {
       let vText = `🛍️ *PRODUCT DETAIL*\n──────────────\n*Name:* ${p.nama_produk}\n──────────────\n\n*AVAILABLE VARIATION:*\n`;
       const vButtons = variants.map((v) => {
@@ -940,7 +1227,8 @@ bot.on("callback_query", async (query) => {
       const { data: variants } = await supabase
         .from("varian")
         .select("*")
-        .eq("kode_produk", state.parent_kode);
+        .eq("kode_produk", state.parent_kode)
+        .order("nama_varian", { ascending: true });
       if (!variants || variants.length === 0)
         return bot.sendMessage(
           chatId,
@@ -965,7 +1253,8 @@ bot.on("callback_query", async (query) => {
       const { data: variants } = await supabase
         .from("varian")
         .select("*")
-        .eq("kode_produk", state.parent_kode);
+        .eq("kode_produk", state.parent_kode)
+        .order("nama_varian", { ascending: true });
       if (!variants || variants.length === 0)
         return bot.sendMessage(chatId, "❌ Produk ini belum punya varian.");
 
@@ -1009,6 +1298,81 @@ bot.on("callback_query", async (query) => {
         resize_keyboard: true,
       },
     });
+    bot.answerCallbackQuery(query.id);
+  }
+
+  if (data.startsWith("stok_")) {
+    const action = data.split("_")[1];
+    const state = adminState[chatId];
+    if (!state)
+      return bot.answerCallbackQuery(query.id, {
+        text: "Sesi habis, ulangi perintah.",
+      });
+
+    if (action === "add") {
+      adminState[chatId].step = "WAITING_STOK_ADD_DATA";
+      bot.sendMessage(
+        chatId,
+        "📝 Masukkan **1 Data Akun** baru:\n\n_(Hanya 1 akun, jika ingin banyak gunakan /addstok)_",
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            keyboard: [[{ text: "❌ Batal" }]],
+            resize_keyboard: true,
+          },
+        },
+      );
+    } else if (action === "edit") {
+      adminState[chatId].step = "WAITING_STOK_EDIT_ID";
+      bot.sendMessage(
+        chatId,
+        "✏️ Masukkan **ID Stok** yang ingin diedit:\n_(Ketik angka ID yang ada di dalam kurung siku, misal: 25)_",
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            keyboard: [[{ text: "❌ Batal" }]],
+            resize_keyboard: true,
+          },
+        },
+      );
+    } else if (action === "del") {
+      adminState[chatId].step = "WAITING_STOK_DEL_ID";
+      bot.sendMessage(
+        chatId,
+        "🗑️ Masukkan **ID Stok** yang ingin dihapus:\n_(Ketik angka ID saja)_",
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            keyboard: [[{ text: "❌ Batal" }]],
+            resize_keyboard: true,
+          },
+        },
+      );
+    }
+    bot.answerCallbackQuery(query.id);
+  }
+
+  // Menangkap klik tombol dari menu /take
+  if (data.startsWith("take_choose_")) {
+    const kodeVarian = data.replace("take_choose_", "");
+
+    // Masukkan ke state admin untuk minta jumlah yang mau diambil
+    adminState[chatId] = {
+      step: "WAITING_TAKE_QTY",
+      v_kode: kodeVarian,
+    };
+
+    bot.sendMessage(
+      chatId,
+      `Berapa jumlah akun untuk \`${kodeVarian}\` yang ingin diambil? \n_(Ketik angkanya saja, misal: 1)_`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          keyboard: [[{ text: "❌ Batal" }]],
+          resize_keyboard: true,
+        },
+      },
+    );
     bot.answerCallbackQuery(query.id);
   }
 
@@ -1434,6 +1798,68 @@ async function bersihkanTransaksiNyangkut() {
   } catch (err) {
     console.error("[SWEEPER] Error:", err.message);
   }
+}
+
+async function eksekusiAmbilStok(chatId, kodeVarian, qty) {
+  // 1. Tarik stok yang statusnya masih 'available'
+  const { data: listStok, error: errStok } = await supabase
+    .from("stok_detail")
+    .select("*")
+    .eq("kode_varian", kodeVarian)
+    .eq("status", "available")
+    .order("id", { ascending: true })
+    .limit(qty);
+
+  if (errStok || !listStok || listStok.length < qty) {
+    const sisa = listStok ? listStok.length : 0;
+    return bot.sendMessage(
+      chatId,
+      `❌ *Stok tidak cukup!*\nHanya tersedia ${sisa} akun untuk varian \`${kodeVarian}\`.`,
+      { parse_mode: "Markdown", reply_markup: { remove_keyboard: true } },
+    );
+  }
+
+  // 2. Ubah status stok menjadi 'sold'
+  const idsToTake = listStok.map((s) => s.id);
+  await supabase
+    .from("stok_detail")
+    .update({
+      status: "sold",
+      keterangan: "Diambil manual oleh Admin (Free)",
+    })
+    .in("id", idsToTake);
+
+  // 3. Sinkronisasi angka stok di katalog
+  const { count: sisaStok } = await supabase
+    .from("stok_detail")
+    .select("*", { count: "exact", head: true })
+    .eq("kode_varian", kodeVarian)
+    .eq("status", "available");
+
+  await supabase
+    .from("varian")
+    .update({ stok: sisaStok || 0 })
+    .eq("kode_varian", kodeVarian);
+
+  // 4. Susun pesan berisi data akun
+  let textAkun = `✅ *BERHASIL AMBIL STOK GRATIS*\n──────────────\n📦 *Varian:* \`${kodeVarian}\`\n🛒 *Jumlah:* ${qty} akun\n──────────────\n\n`;
+
+  listStok.forEach((s, idx) => {
+    textAkun += `*Akun ${idx + 1}:*\n\`${s.data_akun}\`\n\n`;
+  });
+
+  textAkun += `_Sisa stok di katalog otomatis berkurang menjadi ${sisaStok || 0}._`;
+
+  return bot.sendMessage(chatId, textAkun, {
+    parse_mode: "Markdown",
+    reply_markup: {
+      keyboard: [
+        [{ text: "🏷️ List Produk" }, { text: "🎟️ Voucher" }],
+        [{ text: "📁 Laporan Stok" }],
+      ],
+      resize_keyboard: true,
+    },
+  });
 }
 
 // 1. Jalankan fungsi sapu-sapu SATU KALI setiap kali bot baru di-start/restart
